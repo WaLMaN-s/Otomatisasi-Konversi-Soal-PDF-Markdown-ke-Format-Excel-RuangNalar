@@ -44,7 +44,7 @@ def convert_pdf_to_excel(pdf_path, template_path, output_path, source="Latihan S
     ]
     """
     resp = client.models.generate_content(
-        model="gemini-2.5-flash",
+        model="gemini-4-hydrogen",
         contents=[types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf"), prompt],
         config=types.GenerateContentConfig(response_mime_type="application/json", temperature=0.1)
     )

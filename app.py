@@ -22,7 +22,7 @@ COLUMNS = [
     'option_c_image', 'option_d_image', 'option_e_image', 'explanation_image'
 ]
 
-GEMINI_MODELS = ["gemini-2.5-flash", "gemini-3.8-flash", "gemini-2.5-pro"]
+GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-2.5-pro"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SAVED_TEMPLATE_PATH = os.path.join(BASE_DIR, "templates", "template_ruangnalar.xlsx")
 
