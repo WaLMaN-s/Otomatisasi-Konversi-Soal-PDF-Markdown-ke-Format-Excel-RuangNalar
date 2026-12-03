@@ -22,7 +22,7 @@ COLUMNS = [
     'option_c_image', 'option_d_image', 'option_e_image', 'explanation_image'
 ]
 
-GEMINI_MODELS = ["gemini-4-hydrogen", "gemini-2.5-pro"]
+GEMINI_MODELS = ["gemini-4-hydrogen"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SAVED_TEMPLATE_PATH = os.path.join(BASE_DIR, "templates", "template_ruangnalar.xlsx")
 
@@ -959,6 +959,34 @@ def fetch_ollama_models(ollama_url):
     return [m.get("name", "") for m in payload.get("models", []) if m.get("name")]
 
 
+def check_ollama_response(resp, ollama_url, model_name):
+    """Tampilkan pesan error Ollama yang jelas (misal model belum terunduh + daftar model tersedia)."""
+    if resp.status_code < 400:
+        return
+    try:
+        err_detail = resp.json().get("error") or resp.text
+    except Exception:
+        err_detail = resp.text or f"HTTP {resp.status_code}"
+
+    if resp.status_code == 404:
+        available = []
+        try:
+            available = fetch_ollama_models(ollama_url)
+        except Exception:
+            pass
+        if available:
+            raise RuntimeError(
+                f"Model Ollama '{model_name}' tidak ditemukan ({err_detail}). "
+                f"Model lokal yang tersedia di komputer Anda: {', '.join(available)}. "
+                "Klik tombol '🔄 Deteksi Model Ollama Lokal' untuk memilihnya."
+            )
+        raise RuntimeError(
+            f"Model Ollama '{model_name}' belum terpasang ({err_detail}), dan belum ada model lokal di Ollama. "
+            f"Jalankan di terminal: ollama pull {model_name}"
+        )
+    raise RuntimeError(f"Error Ollama ({resp.status_code}): {err_detail}")
+
+
 def parse_with_ollama(input_bytes, input_ext, ollama_url, model_name, exam_type, default_diff):
     if input_ext == "pdf":
         full_text = extract_and_clean_pdf_text(input_bytes)
@@ -991,7 +1019,7 @@ def parse_with_ollama(input_bytes, input_ext, ollama_url, model_name, exam_type,
         },
         timeout=300,
     )
-    resp.raise_for_status()
+    check_ollama_response(resp, ollama_url, model_name)
     content = resp.json().get("message", {}).get("content", "")
     return parse_json_array_safely(content)
 
@@ -1026,8 +1054,9 @@ def parse_with_gemini(input_bytes, input_ext, key, model_id, exam_type, default_
                 candidate_models.append(fb)
 
     last_err = None
+    max_attempts = 3 if auto_fallback else 1
     for candidate in candidate_models:
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             try:
                 response = client.models.generate_content(
                     model=candidate,
@@ -1041,16 +1070,15 @@ def parse_with_gemini(input_bytes, input_ext, key, model_id, exam_type, default_
             except Exception as e:
                 last_err = e
                 if is_transient_gemini_error(e):
-                    if attempt == 0:
-                        time.sleep(2)
+                    if attempt < max_attempts - 1:
+                        time.sleep(2 * (attempt + 1))
                         continue
-                    # Lanjut ke model fallback berikutnya
                     break
                 raise
 
     raise RuntimeError(
-        f"Semua model Gemini yang dicoba ({', '.join(candidate_models)}) sedang sibuk / gagal: {last_err}. "
-        "Saran: gunakan file .md dengan Mode Offline Smart Parser atau Offline AI Lokal (Ollama)."
+        f"Model Gemini ({', '.join(candidate_models)}) sedang sibuk / gagal setelah {max_attempts}x percobaan: {last_err}. "
+        "Saran: coba lagi beberapa saat atau gunakan file .md dengan Mode Offline Smart Parser / Ollama Lokal."
     )
 
 
@@ -1133,7 +1161,7 @@ def generate_explanations_batch(batch_items, exam_type, engine, config, solve_an
             },
             timeout=300,
         )
-        resp.raise_for_status()
+        check_ollama_response(resp, config["ollama_url"], config["ollama_model"])
         content = resp.json().get("message", {}).get("content", "")
         return parse_json_array_safely(content), f"Ollama ({config['ollama_model']})"
 
@@ -1148,8 +1176,10 @@ def generate_explanations_batch(batch_items, exam_type, engine, config, solve_an
                 candidate_models.append(fb)
 
     last_err = None
+    backoff_delays = [3, 6, 12]
+    max_attempts = len(backoff_delays) + 1 if config.get("auto_fallback", True) else 1
     for candidate in candidate_models:
-        for attempt in range(2):
+        for attempt in range(max_attempts):
             try:
                 response = client.models.generate_content(
                     model=candidate,
@@ -1163,8 +1193,8 @@ def generate_explanations_batch(batch_items, exam_type, engine, config, solve_an
             except Exception as e:
                 last_err = e
                 if is_transient_gemini_error(e):
-                    if attempt == 0:
-                        time.sleep(2)
+                    if attempt < max_attempts - 1:
+                        time.sleep(backoff_delays[attempt])
                         continue
                     break
                 raise
@@ -1367,11 +1397,11 @@ with st.sidebar:
         st.caption("100% offline memakai model AI lokal di komputer Anda. Format `.md` sangat disarankan.")
     else:
         api_key = st.text_input("Gemini API Key", type="password", value=os.getenv("GEMINI_API_KEY", ""))
-        model_name = st.selectbox("Model Gemini Utama", GEMINI_MODELS, index=0)
+        model_name = st.selectbox("Model Gemini", GEMINI_MODELS, index=0)
         auto_fallback = st.checkbox(
-            "Auto-retry & fallback ke model lain jika 503 sibuk",
+            "Auto-retry otomatis jika 503 sibuk",
             value=True,
-            help="Jika model utama terkena error 503 UNAVAILABLE, otomatis mencoba ulang dan berpindah ke model cadangan."
+            help="Jika terkena error 503 UNAVAILABLE / 429, otomatis mencoba ulang hingga 3x dengan jeda bertahap."
         )
 
     st.divider()
@@ -1593,6 +1623,16 @@ if "df_result" in st.session_state:
         with gcol2:
             if gen_engine_label.startswith("Offline"):
                 gen_ollama_url = st.text_input("URL Ollama", value=ollama_url, key="gen_ollama_url")
+                if st.button("🔄 Deteksi Model Ollama Lokal", key="btn_detect_ollama_gen"):
+                    try:
+                        found = fetch_ollama_models(gen_ollama_url)
+                        if found:
+                            st.session_state["ollama_models"] = found
+                            st.success(f"Ditemukan {len(found)} model lokal: {', '.join(found)}")
+                        else:
+                            st.warning("Ollama aktif, tetapi belum ada model. Jalankan: `ollama pull qwen2.5:7b`")
+                    except Exception as e:
+                        st.error(f"Gagal terhubung ke Ollama ({gen_ollama_url}): {e}")
                 detected_m = st.session_state.get("ollama_models", [])
                 if detected_m:
                     gen_ollama_model = st.selectbox("Model Ollama", detected_m, index=0, key="gen_ollama_model_sel")
@@ -1629,7 +1669,7 @@ if "df_result" in st.session_state:
                 st.error("Masukkan nama model Ollama terlebih dahulu.")
             else:
                 updated_df = df_cur.copy()
-                batch_size = 5 if is_ollama else 15
+                batch_size = 5
                 total_batches = (len(target_indices) + batch_size - 1) // batch_size
                 progress_bar = st.progress(0, text="Menyiapkan pembuatan pembahasan...")
                 filled_count = 0

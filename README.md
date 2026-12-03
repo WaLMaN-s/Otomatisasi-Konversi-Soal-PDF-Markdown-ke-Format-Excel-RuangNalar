@@ -29,7 +29,7 @@ Pilih jenis paket soal di awal, lalu seluruh pengaturan otomatis menyesuaikan:
    - Menggunakan model AI lokal (misal `qwen2.5:7b`, `gemma3:4b`, `llama3.1:8b`) lewat server Ollama lokal dengan tombol deteksi model otomatis.
 3. **Gemini AI Online (Cloud + Auto-Fallback)**
    - Mendukung input `.md`/`.txt` (lebih cepat & hemat token) maupun `.pdf` multimodal.
-   - Dilengkapi **auto-retry & auto-fallback** antar model (`gemini-4-hydrogen` / `gemini-2.5-pro`) jika terjadi error `503 UNAVAILABLE` / `429`.
+   - Menggunakan model **`gemini-4-hydrogen`** dengan **auto-retry** otomatis jika terjadi lonjakan trafik `503 UNAVAILABLE` / `429`.
 
 ### 4. Lengkapi Pembahasan Otomatis dengan AI
 - Jika file soal hanya memiliki soal dan kunci jawaban (kolom `explanation` kosong/placeholder), tersedia fitur **✨ Lengkapi Pembahasan Otomatis** langsung di halaman preview.
