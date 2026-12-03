@@ -54,6 +54,22 @@ def delete_saved_template():
     if os.path.isfile(SAVED_TEMPLATE_PATH):
         os.remove(SAVED_TEMPLATE_PATH)
 
+
+def build_output_filename(exam_type, source_filename=None, ext="xlsx"):
+    """Buat nama file output dengan format '<JENIS>-<namafile>.<ext>' (misal: TIU-namafilepdf.xlsx)."""
+    ext = ext.lstrip(".")
+    if source_filename:
+        stem = os.path.splitext(os.path.basename(str(source_filename)))[0].strip()
+        stem = re.sub(r'[\\/:*?"<>|]+', '_', stem).strip(" .")
+        if stem:
+            # Hindari duplikasi prefix seperti TIU-TIU-...
+            if re.match(rf'^{re.escape(exam_type)}[\s_\-]+', stem, re.IGNORECASE):
+                return f"{stem}.{ext}"
+            return f"{exam_type}-{stem}.{ext}"
+    if ext == "xlsx":
+        return EXAM_PROFILES[exam_type]["default_filename"]
+    return f"{exam_type}-Draft_Soal.{ext}"
+
 EXAM_PROFILES = {
     "TIU": {
         "label": "TIU (Tes Intelegensia Umum)",
@@ -1421,6 +1437,7 @@ if input_method.startswith("Upload"):
         if st.button("📝 Ekstrak PDF ini ke Draft Markdown (.md) Dulu"):
             extracted_md = extract_and_clean_pdf_text(uploaded_source.getvalue())
             st.session_state["md_editor_text"] = extracted_md
+            st.session_state["last_uploaded_filename"] = uploaded_source.name
             st.success(
                 "Teks PDF berhasil diekstrak ke tab **Paste / Edit Markdown (.md) Langsung**. "
                 "Anda bisa mengunduh atau merapikannya di sana sebelum diproses!"
@@ -1433,10 +1450,13 @@ else:
         placeholder="Tempel isi file .md soal + pembahasan di sini...",
     )
     if md_pasted.strip():
+        draft_md_name = build_output_filename(
+            exam_type, st.session_state.get("last_uploaded_filename"), ext="md"
+        )
         st.download_button(
-            label=f"💾 Simpan Draft sebagai {exam_type}.md",
+            label=f"💾 Simpan Draft sebagai {draft_md_name}",
             data=md_pasted.encode("utf-8"),
-            file_name=f"Draft_Soal_{exam_type}.md",
+            file_name=draft_md_name,
             mime="text/markdown",
         )
 
@@ -1454,9 +1474,12 @@ if st.button(f"🚀 Proses & Konversi Soal {exam_type}", type="primary", disable
     if input_method.startswith("Upload"):
         input_bytes = uploaded_source.getvalue()
         input_ext = os.path.splitext(uploaded_source.name)[1].lower().lstrip(".")
+        source_filename = uploaded_source.name
+        st.session_state["last_uploaded_filename"] = source_filename
     else:
         input_bytes = st.session_state["md_editor_text"].encode("utf-8")
         input_ext = "md"
+        source_filename = st.session_state.get("last_uploaded_filename")
 
     with st.spinner(f"Sedang mengekstrak soal {exam_type} dari .{input_ext} ke format RuangNalar (18 kolom)..."):
         try:
@@ -1495,6 +1518,7 @@ if st.button(f"🚀 Proses & Konversi Soal {exam_type}", type="primary", disable
                 df_result = build_dataframe(items, meta)
                 st.session_state["df_result"] = df_result
                 st.session_state["result_exam_type"] = exam_type
+                st.session_state["result_source_filename"] = source_filename
                 st.session_state["parse_stats"] = parse_stats
                 st.session_state["used_engine"] = used_engine
                 st.success(
@@ -1683,10 +1707,13 @@ if "df_result" in st.session_state:
     edited_df = st.data_editor(df_cur, num_rows="dynamic", width="stretch")
 
     excel_data = export_to_ruangnalar_template(edited_df, tpl_bytes_auto)
+    out_filename = build_output_filename(
+        res_type, st.session_state.get("result_source_filename"), ext="xlsx"
+    )
 
     st.download_button(
-        label=f"📥 Download File Excel RuangNalar {res_type} (.xlsx)",
+        label=f"📥 Download {out_filename}",
         data=excel_data,
-        file_name=EXAM_PROFILES[res_type]["default_filename"],
+        file_name=out_filename,
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
     )
