@@ -2,7 +2,7 @@
 
 Aplikasi web lokal (**Streamlit**) dan skrip **CLI Python** untuk mengonversi dokumen bank soal CPNS/SKD (**TIU, TWK, dan TKP**) dari format **Markdown (`.md`)**, **Teks (`.txt`)**, maupun **PDF (`.pdf`)** menjadi file Excel (`.xlsx`) **18 kolom** yang siap pakai untuk fitur *Bulk Import* **RuangNalar**.
 
-Dirancang agar dapat bekerja **100% offline tanpa API key maupun koneksi internet**, sekaligus menyediakan dukungan opsional **AI Lokal (Ollama)** dan **Gemini AI Online** (dengan auto-retry & auto-fallback) untuk pembuatan pembahasan otomatis maupun pembacaan dokumen kompleks.
+Mendukung **Gemini AI (`gemini-4-hydrogen`)** via API Key serta **Offline Smart Parser** ringan tanpa API key.
 
 ---
 
@@ -20,26 +20,28 @@ Pilih jenis paket soal di awal, lalu seluruh pengaturan otomatis menyesuaikan:
 - **Normalisasi Markdown otomatis**: mendukung hasil konversi dari berbagai tool PDF-to-Markdown (Marker, Docling, Pandoc, MinerU, maupun manual), termasuk heading soal (`### Soal 1`, `## No. 1`), karakter ter-escape (`1\.`, `A\.`), opsi bullet (`- **A.** ...`), blockquote (`> Pembahasan:`), serta tabel Markdown kunci jawaban & skor TKP.
 - Dilengkapi **Contoh Template `.md`** siap unduh untuk masing-masing jenis soal (TIU, TWK, TKP).
 
-### 3. Tiga Mode Ekstraksi (Offline-First)
-1. **Offline Smart Parser (Default — 100% Offline & Tanpa API Key)**
-   - Mendeteksi otomatis tata letak **pembahasan di bagian belakang** maupun **pembahasan inline di bawah tiap soal**.
-   - Mendeteksi berbagai format **kunci jawaban di akhir dokumen** (`KUNCI JAWABAN`, `KUNCI`, `JAWABAN`, `PEMBOBOTAN SKOR`, tabel Markdown, maupun daftar kunci tanpa judul).
+### 3. Dua Mode Ekstraksi Ringan
+1. **Gemini AI Online (Pakai API Key — Default)**
+   - Menggunakan model **`gemini-4-hydrogen`** dengan dukungan input `.md`/`.txt` maupun `.pdf` multimodal.
+   - Dilengkapi **auto-retry** otomatis saat terjadi lonjakan trafik `503 UNAVAILABLE` / `429`.
+2. **Offline Smart Parser (Tanpa API Key)**
+   - Ringan, 100% offline tanpa memakai RAM besar.
+   - Mendeteksi otomatis tata letak **pembahasan di bagian belakang**, **kunci jawaban di akhir dokumen**, maupun **pembahasan inline di bawah tiap soal**.
    - Menangani daftar pernyataan bernomor di dalam soal (`1) 2) 3)`), penggabungan wacana pengantar (`soal nomor X-Y`), dan klasifikasi topik otomatis berbasis kata kunci.
-2. **Offline AI Lokal via Ollama (100% Offline)**
-   - Menggunakan model AI lokal (misal `qwen2.5:7b`, `gemma3:4b`, `llama3.1:8b`) lewat server Ollama lokal dengan tombol deteksi model otomatis.
-3. **Gemini AI Online (Cloud + Auto-Fallback)**
-   - Mendukung input `.md`/`.txt` (lebih cepat & hemat token) maupun `.pdf` multimodal.
-   - Menggunakan model **`gemini-4-hydrogen`** dengan **auto-retry** otomatis jika terjadi lonjakan trafik `503 UNAVAILABLE` / `429`.
 
-### 4. Lengkapi Pembahasan Otomatis dengan AI
-- Jika file soal hanya memiliki soal dan kunci jawaban (kolom `explanation` kosong/placeholder), tersedia fitur **✨ Lengkapi Pembahasan Otomatis** langsung di halaman preview.
-- Dapat dijalankan menggunakan **Ollama (Offline)** maupun **Gemini (Online)** secara bertahap (*batch* dengan *progress bar*), khusus untuk soal yang pembahasannya masih kosong.
+### 4. Lengkapi Pembahasan Otomatis dengan Gemini AI
+- Jika file soal hanya memiliki soal dan kunci jawaban (kolom `explanation` kosong/placeholder), tersedia fitur **✨ Lengkapi Pembahasan Otomatis** langsung di halaman preview menggunakan **Gemini API Key** secara bertahap (*batch* 5 soal dengan *progress bar*).
 
-### 5. Template Excel 18 Kolom RuangNalar Otomatis (Tanpa Upload Berulang)
+### 5. Template Excel 18 Kolom & Penamaan File Otomatis
 - Output langsung mengikuti skema **18 kolom RuangNalar** pada sheet `TEMPLATE_KOSONG`:
   `topic`, `difficulty`, `question_text`, `option_a`–`option_e`, `correct_answer`, `explanation`, `source`, serta `question_image`, `option_a_image`–`option_e_image`, `explanation_image`.
-- Tidak perlu upload template setiap kali pakai: otomatis menggunakan **template bawaan 18 kolom** (lengkap dengan styling header & dropdown *Data Validation* `EASY/MEDIUM/HARD` dan `A–E`), atau otomatis memuat template resmi RuangNalar yang disimpan sekali di sidebar (`Pengaturan Template Excel`) / diletakkan di folder proyek.
+- Tidak perlu upload template setiap kali pakai: otomatis menggunakan **template bawaan 18 kolom** (lengkap dengan styling header & dropdown *Data Validation* `EASY/MEDIUM/HARD` dan `A–E`), atau memuat template resmi RuangNalar yang disimpan sekali di sidebar (`Pengaturan Template Excel`).
+- Nama file hasil otomatis menyertakan jenis ujian dan nama file sumber (contoh: `TIU-Latihan_Paket_1.xlsx`).
 - Dilengkapi **Interactive Data Editor** untuk meninjau dan mengedit tabel langsung sebelum mengunduh `.xlsx`.
+
+### 6. Simpan API Key Permanen (`.env`) & Chat AI (Gemini)
+- **Simpan API Key sekali saja** di sidebar (**💾 Simpan Key**) ke file `.env` lokal (`chmod 600`) yang otomatis diabaikan oleh `.gitignore` sehingga aman dan tidak ikut ter-push ke GitHub.
+- **Menu `💬 Chat AI (Gemini)`**: percakapan multi-turn dengan `gemini-4-hydrogen` untuk tanya jawab materi, cek ulang kunci/pembahasan dari tabel hasil konversi, atau minta dibuatkan soal format Markdown lalu mengirimnya langsung ke editor konverter dalam 1 klik.
 
 ---
 
@@ -75,11 +77,11 @@ streamlit run app.py
 
 ### 3. Alur Penggunaan yang Disarankan
 1. Pilih **Jenis Paket Soal** di sidebar (`TIU`, `TWK`, atau `TKP`).
-2. Pilih **Mode Ekstraksi** (`Offline Smart Parser`, `Ollama Lokal`, atau `Gemini AI Online`).
+2. Pilih **Mode Ekstraksi** (`Gemini AI Online` dengan API Key, atau `Offline Smart Parser` tanpa API Key).
 3. Unggah file `.md` / `.txt` / `.pdf` (atau tempel langsung di tab *Paste / Edit Markdown*).
 4. Klik **Proses & Konversi Soal**.
-5. Jika ada pembahasan yang masih kosong, klik **✨ Lengkapi Pembahasan Otomatis** (bisa offline pakai Ollama atau online pakai Gemini).
-6. Tinjau/edit hasil pada tabel preview, lalu klik **📥 Download File Excel RuangNalar (.xlsx)**.
+5. Jika ada pembahasan yang masih kosong, klik **✨ Lengkapi Pembahasan Otomatis** menggunakan Gemini API Key.
+6. Tinjau/edit hasil pada tabel preview, lalu klik **📥 Download `<JENIS>-<namafile>.xlsx`**.
 
 ### 4. Penggunaan Mode CLI (Opsional)
 ```bash
@@ -87,17 +89,7 @@ export GEMINI_API_KEY="api_key_anda"
 python cli_converter.py \
   --pdf "Soal_Latihan_TIU.pdf" \
   --template "Template_RuangNalar.xlsx" \
-  --out "Hasil_TIU_RuangNalar.xlsx" \
+  --out "TIU-Soal_Latihan_TIU.xlsx" \
   --source "Latihan Soal HOTS TIU" \
   --difficulty "MEDIUM"
 ```
-
----
-
-## Persyaratan Opsional untuk AI Lokal (Ollama)
-Jika ingin memakai mode **Offline AI Lokal** atau fitur generate pembahasan tanpa internet:
-```bash
-ollama pull qwen2.5:7b
-ollama serve
-```
-Lalu pilih **Offline AI Lokal (Ollama)** di sidebar aplikasi dan klik **🔄 Deteksi Model Ollama Lokal**.

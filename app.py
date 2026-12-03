@@ -9,7 +9,6 @@ import re
 import io
 import os
 import time
-import requests
 from pypdf import PdfReader
 
 st.set_page_config(page_title="PDF / Markdown Soal → Excel RuangNalar", page_icon="📄", layout="wide")
@@ -25,6 +24,82 @@ COLUMNS = [
 GEMINI_MODELS = ["gemini-4-hydrogen"]
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SAVED_TEMPLATE_PATH = os.path.join(BASE_DIR, "templates", "template_ruangnalar.xlsx")
+ENV_FILE_PATH = os.path.join(BASE_DIR, ".env")
+
+
+def load_saved_api_key():
+    """Muat GEMINI_API_KEY dari file .env lokal (prioritas) atau environment variable."""
+    if os.path.isfile(ENV_FILE_PATH):
+        try:
+            with open(ENV_FILE_PATH, "r", encoding="utf-8") as f:
+                for line in f:
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#") or "=" not in stripped:
+                        continue
+                    k, v = stripped.split("=", 1)
+                    if k.strip() == "GEMINI_API_KEY":
+                        val = v.strip().strip('"').strip("'")
+                        if val:
+                            return val
+        except OSError:
+            pass
+    return os.getenv("GEMINI_API_KEY", "").strip()
+
+
+def has_saved_env_api_key():
+    if not os.path.isfile(ENV_FILE_PATH):
+        return False
+    try:
+        with open(ENV_FILE_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                stripped = line.strip()
+                if stripped.startswith("GEMINI_API_KEY="):
+                    val = stripped.split("=", 1)[1].strip().strip('"').strip("'")
+                    if val:
+                        return True
+    except OSError:
+        return False
+    return False
+
+
+def save_api_key_to_env(api_key_value):
+    """Simpan GEMINI_API_KEY permanen ke file .env (sudah masuk .gitignore)."""
+    clean_key = api_key_value.strip()
+    lines = []
+    found = False
+    if os.path.isfile(ENV_FILE_PATH):
+        with open(ENV_FILE_PATH, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.strip().startswith("GEMINI_API_KEY="):
+                    lines.append(f'GEMINI_API_KEY="{clean_key}"\n')
+                    found = True
+                else:
+                    lines.append(line)
+    if not found:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines.append(f'GEMINI_API_KEY="{clean_key}"\n')
+
+    with open(ENV_FILE_PATH, "w", encoding="utf-8") as f:
+        f.writelines(lines)
+    try:
+        os.chmod(ENV_FILE_PATH, 0o600)
+    except OSError:
+        pass
+    os.environ["GEMINI_API_KEY"] = clean_key
+
+
+def delete_saved_api_key():
+    """Hapus GEMINI_API_KEY dari file .env lokal."""
+    if os.path.isfile(ENV_FILE_PATH):
+        with open(ENV_FILE_PATH, "r", encoding="utf-8") as f:
+            kept = [ln for ln in f if not ln.strip().startswith("GEMINI_API_KEY=")]
+        if kept:
+            with open(ENV_FILE_PATH, "w", encoding="utf-8") as f:
+                f.writelines(kept)
+        else:
+            os.remove(ENV_FILE_PATH)
+    os.environ.pop("GEMINI_API_KEY", None)
 
 
 def load_default_template():
@@ -335,6 +410,10 @@ if "default_source_input" not in st.session_state:
     st.session_state["default_source_input"] = EXAM_PROFILES[st.session_state["exam_type"]]["default_source"]
 if "md_editor_text" not in st.session_state:
     st.session_state["md_editor_text"] = ""
+if "gemini_api_key_input" not in st.session_state:
+    st.session_state["gemini_api_key_input"] = load_saved_api_key()
+if "chat_messages" not in st.session_state:
+    st.session_state["chat_messages"] = []
 
 
 def build_extraction_prompt(exam_type, default_diff):
@@ -952,78 +1031,6 @@ def parse_json_array_safely(raw_text):
     return []
 
 
-def fetch_ollama_models(ollama_url):
-    resp = requests.get(f"{ollama_url.rstrip('/')}/api/tags", timeout=3)
-    resp.raise_for_status()
-    payload = resp.json()
-    return [m.get("name", "") for m in payload.get("models", []) if m.get("name")]
-
-
-def check_ollama_response(resp, ollama_url, model_name):
-    """Tampilkan pesan error Ollama yang jelas (misal model belum terunduh + daftar model tersedia)."""
-    if resp.status_code < 400:
-        return
-    try:
-        err_detail = resp.json().get("error") or resp.text
-    except Exception:
-        err_detail = resp.text or f"HTTP {resp.status_code}"
-
-    if resp.status_code == 404:
-        available = []
-        try:
-            available = fetch_ollama_models(ollama_url)
-        except Exception:
-            pass
-        if available:
-            raise RuntimeError(
-                f"Model Ollama '{model_name}' tidak ditemukan ({err_detail}). "
-                f"Model lokal yang tersedia di komputer Anda: {', '.join(available)}. "
-                "Klik tombol '🔄 Deteksi Model Ollama Lokal' untuk memilihnya."
-            )
-        raise RuntimeError(
-            f"Model Ollama '{model_name}' belum terpasang ({err_detail}), dan belum ada model lokal di Ollama. "
-            f"Jalankan di terminal: ollama pull {model_name}"
-        )
-    raise RuntimeError(f"Error Ollama ({resp.status_code}): {err_detail}")
-
-
-def parse_with_ollama(input_bytes, input_ext, ollama_url, model_name, exam_type, default_diff):
-    if input_ext == "pdf":
-        full_text = extract_and_clean_pdf_text(input_bytes)
-    else:
-        full_text = input_bytes.decode("utf-8", errors="replace") if isinstance(input_bytes, bytes) else str(input_bytes)
-
-    if not full_text.strip():
-        raise ValueError("Tidak ada teks yang dapat diekstrak dari dokumen.")
-
-    prompt = build_extraction_prompt(exam_type, default_diff)
-    url = f"{ollama_url.rstrip('/')}/api/chat"
-
-    resp = requests.post(
-        url,
-        json={
-            "model": model_name,
-            "messages": [
-                {
-                    "role": "system",
-                    "content": "Kamu adalah asisten ekstraksi soal ujian CPNS/SKD yang hanya mengembalikan JSON valid."
-                },
-                {
-                    "role": "user",
-                    "content": f"{prompt}\n\nBerikut isi dokumen soal (Markdown/Teks):\n{full_text}"
-                },
-            ],
-            "stream": False,
-            "format": "json",
-            "options": {"temperature": 0.1},
-        },
-        timeout=300,
-    )
-    check_ollama_response(resp, ollama_url, model_name)
-    content = resp.json().get("message", {}).get("content", "")
-    return parse_json_array_safely(content)
-
-
 def is_transient_gemini_error(exc):
     msg = str(exc).lower()
     return any(tok in msg for tok in ("503", "unavailable", "high demand", "overloaded", "429", "resource_exhausted"))
@@ -1078,7 +1085,7 @@ def parse_with_gemini(input_bytes, input_ext, key, model_id, exam_type, default_
 
     raise RuntimeError(
         f"Model Gemini ({', '.join(candidate_models)}) sedang sibuk / gagal setelah {max_attempts}x percobaan: {last_err}. "
-        "Saran: coba lagi beberapa saat atau gunakan file .md dengan Mode Offline Smart Parser / Ollama Lokal."
+        "Saran: coba lagi beberapa saat atau gunakan file .md dengan Mode Offline Smart Parser."
     )
 
 
@@ -1139,31 +1146,8 @@ Daftar soal:
 """.strip()
 
 
-def generate_explanations_batch(batch_items, exam_type, engine, config, solve_answer=False):
+def generate_explanations_batch(batch_items, exam_type, config, solve_answer=False):
     prompt = build_explanation_batch_prompt(batch_items, exam_type, solve_answer=solve_answer)
-
-    if engine == "ollama":
-        url = f"{config['ollama_url'].rstrip('/')}/api/chat"
-        resp = requests.post(
-            url,
-            json={
-                "model": config["ollama_model"],
-                "messages": [
-                    {
-                        "role": "system",
-                        "content": "Kamu adalah tutor ahli CPNS/SKD yang hanya mengembalikan JSON array valid."
-                    },
-                    {"role": "user", "content": prompt},
-                ],
-                "stream": False,
-                "format": "json",
-                "options": {"temperature": 0.2},
-            },
-            timeout=300,
-        )
-        check_ollama_response(resp, config["ollama_url"], config["ollama_model"])
-        content = resp.json().get("message", {}).get("content", "")
-        return parse_json_array_safely(content), f"Ollama ({config['ollama_model']})"
 
     from google import genai
     from google.genai import types
@@ -1200,6 +1184,64 @@ def generate_explanations_batch(batch_items, exam_type, engine, config, solve_an
                 raise
 
     raise RuntimeError(f"Gagal generate pembahasan dengan Gemini ({', '.join(candidate_models)}): {last_err}")
+
+
+def chat_with_gemini(messages, key, model_id, exam_type, context_df=None, auto_retry=True):
+    """Kirim percakapan multi-turn ke Gemini AI dengan konteks soal opsional dan auto-retry 503."""
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=key)
+    profile = EXAM_PROFILES[exam_type]
+
+    sys_parts = [
+        f"Kamu adalah asisten AI cerdas untuk penyusunan & pembahasan bank soal CPNS/SKD RuangNalar.",
+        f"Paket aktif saat ini: {profile['label']} (topik: {', '.join(profile['topics'])}).",
+        "Jawab dalam bahasa Indonesia yang jelas, terstruktur, dan akurat.",
+        "Jika pengguna meminta dibuatkan soal baru atau merapikan soal untuk dikonversi ke Excel, gunakan format Markdown rapi: "
+        "'### Soal 1', opsi '- **A.** ...' s/d '- **E.** ...', '**Jawaban:** X' (atau '**Skor:** A=..., B=...' untuk TKP), dan '**Pembahasan:** ...'.",
+    ]
+
+    if context_df is not None and len(context_df) > 0:
+        preview_rows = []
+        for idx, row in context_df.head(40).iterrows():
+            preview_rows.append(
+                f"No.{idx + 1} [{row.get('topic', '')}] Kunci={row.get('correct_answer', '')}\n"
+                f"Soal: {str(row.get('question_text', ''))[:350]}\n"
+                f"A: {row.get('option_a', '')} | B: {row.get('option_b', '')} | C: {row.get('option_c', '')} | "
+                f"D: {row.get('option_d', '')} | E: {row.get('option_e', '')}\n"
+                f"Pembahasan: {str(row.get('explanation', ''))[:300]}"
+            )
+        sys_parts.append("Konteks tabel soal hasil ekstraksi pengguna saat ini:\n\n" + "\n---\n".join(preview_rows))
+
+    system_instruction = "\n\n".join(sys_parts)
+    contents = []
+    for m in messages:
+        role = "model" if m["role"] == "assistant" else "user"
+        contents.append(types.Content(role=role, parts=[types.Part.from_text(text=m["content"])]))
+
+    backoff_delays = [3, 6, 12]
+    max_attempts = len(backoff_delays) + 1 if auto_retry else 1
+    last_err = None
+    for attempt in range(max_attempts):
+        try:
+            response = client.models.generate_content(
+                model=model_id,
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=system_instruction,
+                    temperature=0.4,
+                ),
+            )
+            return (response.text or "").strip()
+        except Exception as e:
+            last_err = e
+            if is_transient_gemini_error(e) and attempt < max_attempts - 1:
+                time.sleep(backoff_delays[attempt])
+                continue
+            raise
+
+    raise RuntimeError(f"Gagal terhubung ke Gemini ({model_id}): {last_err}")
 
 
 def build_dataframe(items, meta):
@@ -1327,11 +1369,7 @@ def export_to_ruangnalar_template(df, template_bytes=None):
 
 # ===================== UI =====================
 
-st.title("📄 Konverter PDF / Markdown Soal → Excel RuangNalar (18 Kolom)")
-st.markdown(
-    "Pilih **Jenis Soal (TIU / TWK / TKP)** terlebih dahulu, lalu unggah file **Markdown (`.md`) / Teks (`.txt`) / PDF (`.pdf`)** "
-    "atau paste Markdown langsung. File `.md` jauh lebih rapi, lebih akurat di **Mode Offline**, dan lebih ringan untuk **AI (Ollama / Gemini)**."
-)
+st.title("📄 Konverter Soal → Excel RuangNalar & 💬 Chat Gemini AI")
 
 with st.sidebar:
     st.header("1️⃣ Pilih Jenis Paket Soal")
@@ -1345,24 +1383,53 @@ with st.sidebar:
     st.caption(EXAM_PROFILES[exam_type]["description"])
 
     st.divider()
+    st.header("🔑 Gemini API Key")
+    if has_saved_env_api_key():
+        st.caption("✅ API Key tersimpan permanen di `.env` (otomatis dimuat tiap kali jalan).")
+    else:
+        st.caption("Masukkan key sekali lalu klik **Simpan Key** agar tidak perlu input ulang.")
+
+    api_key = st.text_input(
+        "Gemini API Key",
+        type="password",
+        key="gemini_api_key_input",
+        placeholder="AIza...",
+    )
+    kcol1, kcol2 = st.columns(2)
+    with kcol1:
+        if st.button("💾 Simpan Key", width="stretch"):
+            if api_key.strip():
+                save_api_key_to_env(api_key.strip())
+                st.success("Tersimpan permanen di `.env`!")
+                st.rerun()
+            else:
+                st.warning("Isi API Key dulu.")
+    with kcol2:
+        if st.button("🗑️ Hapus Key", width="stretch", disabled=not has_saved_env_api_key()):
+            delete_saved_api_key()
+            st.session_state["gemini_api_key_input"] = ""
+            st.info("Key dihapus dari `.env`.")
+            st.rerun()
+
+    model_name = st.selectbox("Model Gemini", GEMINI_MODELS, index=0)
+    auto_fallback = st.checkbox(
+        "Auto-retry otomatis jika 503 sibuk",
+        value=True,
+        help="Jika terkena error 503 UNAVAILABLE / 429, otomatis mencoba ulang dengan jeda bertahap."
+    )
+
+    st.divider()
     st.header("2️⃣ Metode Ekstraksi")
     mode = st.radio(
         "Pilih Mode:",
         [
-            "Offline Smart Parser (Tanpa Internet & API Key)",
-            "Offline AI Lokal (Ollama - Tanpa Internet)",
-            "Gemini AI Online (Cloud / Auto-Fallback)",
+            "Gemini AI Online (Pakai API Key)",
+            "Offline Smart Parser (Tanpa API Key)",
         ],
         index=0,
     )
 
     layout_mode = "auto"
-    ollama_url = "http://localhost:11434"
-    ollama_model = "qwen2.5:7b"
-    api_key = ""
-    model_name = GEMINI_MODELS[0]
-    auto_fallback = True
-
     if mode.startswith("Offline Smart"):
         layout_choice = st.selectbox(
             "Tata Letak Dokumen",
@@ -1375,34 +1442,7 @@ with st.sidebar:
             index=0,
         )
         layout_mode = layout_choice
-        st.info("100% offline. Sangat akurat untuk file `.md` (Markdown) maupun `.pdf` berbasis teks.")
-    elif mode.startswith("Offline AI"):
-        ollama_url = st.text_input("URL Server Ollama", value="http://localhost:11434")
-        if st.button("🔄 Deteksi Model Ollama Lokal"):
-            try:
-                detected = fetch_ollama_models(ollama_url)
-                if detected:
-                    st.session_state["ollama_models"] = detected
-                    st.success(f"Ditemukan {len(detected)} model lokal.")
-                else:
-                    st.warning("Ollama aktif, tetapi belum ada model (`ollama pull qwen2.5:7b`).")
-            except Exception as e:
-                st.error(f"Gagal terhubung ke Ollama: {e}")
-
-        detected_models = st.session_state.get("ollama_models", [])
-        if detected_models:
-            ollama_model = st.selectbox("Model Ollama Lokal", detected_models, index=0)
-        else:
-            ollama_model = st.text_input("Nama Model Ollama", value="qwen2.5:7b")
-        st.caption("100% offline memakai model AI lokal di komputer Anda. Format `.md` sangat disarankan.")
-    else:
-        api_key = st.text_input("Gemini API Key", type="password", value=os.getenv("GEMINI_API_KEY", ""))
-        model_name = st.selectbox("Model Gemini", GEMINI_MODELS, index=0)
-        auto_fallback = st.checkbox(
-            "Auto-retry otomatis jika 503 sibuk",
-            value=True,
-            help="Jika terkena error 503 UNAVAILABLE / 429, otomatis mencoba ulang hingga 3x dengan jeda bertahap."
-        )
+        st.info("100% offline & ringan. Sangat akurat untuk file `.md` (Markdown) maupun `.pdf` berbasis teks.")
 
     st.divider()
     st.subheader("3️⃣ Default Metadata Soal")
@@ -1430,330 +1470,366 @@ with st.sidebar:
                 st.success("Kembali menggunakan template bawaan 18 kolom.")
                 st.rerun()
 
-profile_now = EXAM_PROFILES[exam_type]
-st.info(
-    f"**Format Aktif:** {profile_now['label']} • **Template Excel:** {tpl_label} • "
-    f"**Input Didukung:** `.md`, `.txt`, `.pdf`"
-)
-
-with st.expander(f"💡 Tips & Contoh Format Markdown (.md) Terbaik untuk {exam_type}"):
-    st.markdown(
-        "Mengubah PDF ke **Markdown (`.md`)** terlebih dahulu membuat hasil ekstraksi jauh lebih rapi "
-        "untuk **Mode Offline**, **Ollama**, maupun **Gemini** (lebih sedikit token & jarang error 503). "
-        "Parser mendukung heading (`### Soal 1`), bullet opsi (`- **A.** ...`), tabel kunci/skor Markdown, "
-        "maupun format pembahasan inline/terpisah."
-    )
-    sample_md = get_sample_markdown(exam_type)
-    st.code(sample_md, language="markdown")
-    st.download_button(
-        label=f"⬇️ Download Contoh Template {exam_type} (.md)",
-        data=sample_md.encode("utf-8"),
-        file_name=f"Contoh_Format_{exam_type}.md",
-        mime="text/markdown",
-    )
-
-input_method = st.radio(
-    "Sumber Soal:",
-    ["Upload File (.md / .txt / .pdf)", "Paste / Edit Markdown (.md) Langsung"],
+active_page = st.radio(
+    "Pilih Menu:",
+    ["📄 Konverter Soal → Excel", "💬 Chat AI (Gemini)"],
     horizontal=True,
+    label_visibility="collapsed",
+    key="active_page_radio",
 )
-uploaded_source = None
-if input_method.startswith("Upload"):
-    uploaded_source = st.file_uploader(
-        f"Upload File Soal {exam_type} (.md, .txt, atau .pdf)",
-        type=["md", "txt", "pdf"],
+
+profile_now = EXAM_PROFILES[exam_type]
+
+if active_page.startswith("📄"):
+    st.info(
+        f"**Format Aktif:** {profile_now['label']} • **Template Excel:** {tpl_label} • "
+        f"**Input Didukung:** `.md`, `.txt`, `.pdf`"
     )
-    if uploaded_source is not None and uploaded_source.name.lower().endswith(".pdf"):
-        if st.button("📝 Ekstrak PDF ini ke Draft Markdown (.md) Dulu"):
-            extracted_md = extract_and_clean_pdf_text(uploaded_source.getvalue())
-            st.session_state["md_editor_text"] = extracted_md
-            st.session_state["last_uploaded_filename"] = uploaded_source.name
-            st.success(
-                "Teks PDF berhasil diekstrak ke tab **Paste / Edit Markdown (.md) Langsung**. "
-                "Anda bisa mengunduh atau merapikannya di sana sebelum diproses!"
-            )
-else:
-    md_pasted = st.text_area(
-        f"Tempel atau Edit Markdown Soal {exam_type}",
-        key="md_editor_text",
-        height=260,
-        placeholder="Tempel isi file .md soal + pembahasan di sini...",
-    )
-    if md_pasted.strip():
-        draft_md_name = build_output_filename(
-            exam_type, st.session_state.get("last_uploaded_filename"), ext="md"
+
+    with st.expander(f"💡 Tips & Contoh Format Markdown (.md) Terbaik untuk {exam_type}"):
+        st.markdown(
+            "Mengubah PDF ke **Markdown (`.md`)** terlebih dahulu membuat hasil ekstraksi jauh lebih rapi "
+            "untuk **Mode Offline** maupun **Gemini AI** (lebih sedikit token & lebih cepat). "
+            "Parser mendukung heading (`### Soal 1`), bullet opsi (`- **A.** ...`), tabel kunci/skor Markdown, "
+            "maupun format pembahasan inline/terpisah."
         )
+        sample_md = get_sample_markdown(exam_type)
+        st.code(sample_md, language="markdown")
         st.download_button(
-            label=f"💾 Simpan Draft sebagai {draft_md_name}",
-            data=md_pasted.encode("utf-8"),
-            file_name=draft_md_name,
+            label=f"⬇️ Download Contoh Template {exam_type} (.md)",
+            data=sample_md.encode("utf-8"),
+            file_name=f"Contoh_Format_{exam_type}.md",
             mime="text/markdown",
         )
 
-has_input = (
-    (input_method.startswith("Upload") and uploaded_source is not None)
-    or (not input_method.startswith("Upload") and bool(st.session_state.get("md_editor_text", "").strip()))
-)
-
-if st.button(f"🚀 Proses & Konversi Soal {exam_type}", type="primary", disabled=not has_input):
-    meta = {
-        "exam_type": exam_type,
-        "difficulty": default_difficulty,
-        "source": default_source,
-    }
+    input_method = st.radio(
+        "Sumber Soal:",
+        ["Upload File (.md / .txt / .pdf)", "Paste / Edit Markdown (.md) Langsung"],
+        horizontal=True,
+    )
+    uploaded_source = None
     if input_method.startswith("Upload"):
-        input_bytes = uploaded_source.getvalue()
-        input_ext = os.path.splitext(uploaded_source.name)[1].lower().lstrip(".")
-        source_filename = uploaded_source.name
-        st.session_state["last_uploaded_filename"] = source_filename
-    else:
-        input_bytes = st.session_state["md_editor_text"].encode("utf-8")
-        input_ext = "md"
-        source_filename = st.session_state.get("last_uploaded_filename")
-
-    with st.spinner(f"Sedang mengekstrak soal {exam_type} dari .{input_ext} ke format RuangNalar (18 kolom)..."):
-        try:
-            parse_stats = None
-            used_engine = mode
-            if mode.startswith("Offline Smart"):
-                items, parse_stats = parse_with_offline_parser(
-                    input_bytes, input_ext, exam_type, default_difficulty, layout_mode=layout_mode
-                )
-            elif mode.startswith("Offline AI"):
-                if not ollama_model.strip():
-                    st.error("Masukkan nama model Ollama terlebih dahulu.")
-                    st.stop()
-                items = parse_with_ollama(
-                    input_bytes, input_ext, ollama_url, ollama_model.strip(), exam_type, default_difficulty
-                )
-                used_engine = f"Ollama ({ollama_model.strip()})"
-            else:
-                if not api_key:
-                    st.error("Masukkan Gemini API Key terlebih dahulu di sidebar, atau gunakan Mode Offline.")
-                    st.stop()
-                items, used_model = parse_with_gemini(
-                    input_bytes, input_ext, api_key, model_name, exam_type, default_difficulty,
-                    auto_fallback=auto_fallback
-                )
-                used_engine = f"Gemini ({used_model})"
-                if used_model != model_name:
-                    st.info(f"Model `{model_name}` sedang sibuk (503). Otomatis beralih ke `{used_model}` dan berhasil!")
-
-            if not items:
-                st.warning(
-                    "Tidak ada soal yang berhasil terdeteksi. Coba konversi ke `.md` lalu cek format nomor soal & opsi A–E, "
-                    "ubah Tata Letak Dokumen, atau gunakan mode Offline AI Lokal (Ollama) / Gemini AI."
-                )
-            else:
-                df_result = build_dataframe(items, meta)
-                st.session_state["df_result"] = df_result
-                st.session_state["result_exam_type"] = exam_type
-                st.session_state["result_source_filename"] = source_filename
-                st.session_state["parse_stats"] = parse_stats
-                st.session_state["used_engine"] = used_engine
-                st.success(
-                    f"Berhasil mengekstrak {len(df_result)} soal **{exam_type}** "
-                    f"(input `.{input_ext}`, engine: {used_engine})!"
-                )
-        except Exception as e:
-            st.error(f"Terjadi kesalahan saat memproses file .{input_ext}: {e}")
-
-if "df_result" in st.session_state:
-    df_cur = st.session_state["df_result"]
-    res_type = st.session_state.get("result_exam_type", exam_type)
-    stats = st.session_state.get("parse_stats")
-
-    missing_exp_indices = [
-        idx for idx, row in df_cur.iterrows()
-        if is_placeholder_explanation(row.get("explanation"))
-    ]
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Jenis Paket", res_type)
-    m2.metric("Total Soal", len(df_cur))
-    m3.metric("Pembahasan Kosong", f"{len(missing_exp_indices)}/{len(df_cur)}")
-    if stats:
-        m4.metric("Kunci Terdeteksi", f"{stats['keys_found']}/{len(df_cur)}")
-        st.caption(
-            f"Layout terdeteksi: **{stats['detected_layout']}** | "
-            f"Soal terhubung wacana: **{stats['passages_linked']}**"
+        uploaded_source = st.file_uploader(
+            f"Upload File Soal {exam_type} (.md, .txt, atau .pdf)",
+            type=["md", "txt", "pdf"],
         )
+        if uploaded_source is not None and uploaded_source.name.lower().endswith(".pdf"):
+            if st.button("📝 Ekstrak PDF ini ke Draft Markdown (.md) Dulu"):
+                extracted_md = extract_and_clean_pdf_text(uploaded_source.getvalue())
+                st.session_state["md_editor_text"] = extracted_md
+                st.session_state["last_uploaded_filename"] = uploaded_source.name
+                st.success(
+                    "Teks PDF berhasil diekstrak ke tab **Paste / Edit Markdown (.md) Langsung**. "
+                    "Anda bisa mengunduh atau merapikannya di sana sebelum diproses!"
+                )
     else:
-        figural_cnt = int(df_cur["question_text"].astype(str).str.contains("GAMBAR FIGURAL", na=False).sum())
-        m4.metric("Perlu Upload Gambar", figural_cnt)
+        md_pasted = st.text_area(
+            f"Tempel atau Edit Markdown Soal {exam_type}",
+            key="md_editor_text",
+            height=260,
+            placeholder="Tempel isi file .md soal + pembahasan di sini...",
+        )
+        if md_pasted.strip():
+            draft_md_name = build_output_filename(
+                exam_type, st.session_state.get("last_uploaded_filename"), ext="md"
+            )
+            st.download_button(
+                label=f"💾 Simpan Draft sebagai {draft_md_name}",
+                data=md_pasted.encode("utf-8"),
+                file_name=draft_md_name,
+                mime="text/markdown",
+            )
 
-    with st.expander(
-        f"✨ Lengkapi Pembahasan Otomatis dengan AI ({len(missing_exp_indices)} soal belum punya pembahasan)",
-        expanded=(len(missing_exp_indices) > 0),
-    ):
-        if missing_exp_indices:
-            st.warning(
-                f"Terdeteksi **{len(missing_exp_indices)} dari {len(df_cur)} soal** belum memiliki pembahasan lengkap "
-                "(kosong atau hanya placeholder). Anda bisa melengkapinya otomatis secara **Offline (Ollama)** atau **Online (Gemini)**."
+    has_input = (
+        (input_method.startswith("Upload") and uploaded_source is not None)
+        or (not input_method.startswith("Upload") and bool(st.session_state.get("md_editor_text", "").strip()))
+    )
+
+    if st.button(f"🚀 Proses & Konversi Soal {exam_type}", type="primary", disabled=not has_input):
+        meta = {
+            "exam_type": exam_type,
+            "difficulty": default_difficulty,
+            "source": default_source,
+        }
+        if input_method.startswith("Upload"):
+            input_bytes = uploaded_source.getvalue()
+            input_ext = os.path.splitext(uploaded_source.name)[1].lower().lstrip(".")
+            source_filename = uploaded_source.name
+            st.session_state["last_uploaded_filename"] = source_filename
+        else:
+            input_bytes = st.session_state["md_editor_text"].encode("utf-8")
+            input_ext = "md"
+            source_filename = st.session_state.get("last_uploaded_filename")
+
+        with st.spinner(f"Sedang mengekstrak soal {exam_type} dari .{input_ext} ke format RuangNalar (18 kolom)..."):
+            try:
+                parse_stats = None
+                used_engine = mode
+                if mode.startswith("Offline Smart"):
+                    items, parse_stats = parse_with_offline_parser(
+                        input_bytes, input_ext, exam_type, default_difficulty, layout_mode=layout_mode
+                    )
+                else:
+                    if not api_key.strip():
+                        st.error("Masukkan & simpan Gemini API Key terlebih dahulu di sidebar, atau gunakan Mode Offline Smart Parser.")
+                        st.stop()
+                    items, used_model = parse_with_gemini(
+                        input_bytes, input_ext, api_key.strip(), model_name, exam_type, default_difficulty,
+                        auto_fallback=auto_fallback
+                    )
+                    used_engine = f"Gemini ({used_model})"
+
+                if not items:
+                    st.warning(
+                        "Tidak ada soal yang berhasil terdeteksi. Coba konversi ke `.md` lalu cek format nomor soal & opsi A–E, "
+                        "ubah Tata Letak Dokumen, atau gunakan mode Gemini AI."
+                    )
+                else:
+                    df_result = build_dataframe(items, meta)
+                    st.session_state["df_result"] = df_result
+                    st.session_state["result_exam_type"] = exam_type
+                    st.session_state["result_source_filename"] = source_filename
+                    st.session_state["parse_stats"] = parse_stats
+                    st.session_state["used_engine"] = used_engine
+                    st.success(
+                        f"Berhasil mengekstrak {len(df_result)} soal **{exam_type}** "
+                        f"(input `.{input_ext}`, engine: {used_engine})!"
+                    )
+            except Exception as e:
+                st.error(f"Terjadi kesalahan saat memproses file .{input_ext}: {e}")
+
+    if "df_result" in st.session_state:
+        df_cur = st.session_state["df_result"]
+        res_type = st.session_state.get("result_exam_type", exam_type)
+        stats = st.session_state.get("parse_stats")
+
+        missing_exp_indices = [
+            idx for idx, row in df_cur.iterrows()
+            if is_placeholder_explanation(row.get("explanation"))
+        ]
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Jenis Paket", res_type)
+        m2.metric("Total Soal", len(df_cur))
+        m3.metric("Pembahasan Kosong", f"{len(missing_exp_indices)}/{len(df_cur)}")
+        if stats:
+            m4.metric("Kunci Terdeteksi", f"{stats['keys_found']}/{len(df_cur)}")
+            st.caption(
+                f"Layout terdeteksi: **{stats['detected_layout']}** | "
+                f"Soal terhubung wacana: **{stats['passages_linked']}**"
             )
         else:
-            st.success("Semua soal sudah memiliki pembahasan. Anda tetap bisa generate ulang jika diperlukan.")
+            figural_cnt = int(df_cur["question_text"].astype(str).str.contains("GAMBAR FIGURAL", na=False).sum())
+            m4.metric("Perlu Upload Gambar", figural_cnt)
 
-        gcol1, gcol2 = st.columns(2)
-        with gcol1:
-            gen_engine_label = st.radio(
-                "Engine Pembuat Pembahasan:",
-                [
-                    "Offline AI Lokal (Ollama - Tanpa Internet)",
-                    "Gemini AI Online (Auto-Fallback)",
-                ],
-                index=0,
-                key="gen_exp_engine",
-            )
-            gen_scope = st.radio(
-                "Target Soal:",
-                [
-                    f"Hanya yang kosong/placeholder ({len(missing_exp_indices)} soal)",
-                    f"Semua soal ({len(df_cur)} soal)",
-                ],
-                index=0 if missing_exp_indices else 1,
-                key="gen_exp_scope",
-            )
-            solve_answer_opt = st.checkbox(
-                "Sekaligus tentukan/verifikasi kunci jawaban (`correct_answer`)",
-                value=(bool(stats) and stats.get("keys_found", len(df_cur)) < len(df_cur)),
-                help="Centang jika file soal Anda tidak memiliki kunci jawaban, atau biarkan tidak tercentang agar AI mengikuti kunci jawaban yang sudah ada."
-            )
-
-        with gcol2:
-            if gen_engine_label.startswith("Offline"):
-                gen_ollama_url = st.text_input("URL Ollama", value=ollama_url, key="gen_ollama_url")
-                if st.button("🔄 Deteksi Model Ollama Lokal", key="btn_detect_ollama_gen"):
-                    try:
-                        found = fetch_ollama_models(gen_ollama_url)
-                        if found:
-                            st.session_state["ollama_models"] = found
-                            st.success(f"Ditemukan {len(found)} model lokal: {', '.join(found)}")
-                        else:
-                            st.warning("Ollama aktif, tetapi belum ada model. Jalankan: `ollama pull qwen2.5:7b`")
-                    except Exception as e:
-                        st.error(f"Gagal terhubung ke Ollama ({gen_ollama_url}): {e}")
-                detected_m = st.session_state.get("ollama_models", [])
-                if detected_m:
-                    gen_ollama_model = st.selectbox("Model Ollama", detected_m, index=0, key="gen_ollama_model_sel")
-                else:
-                    gen_ollama_model = st.text_input("Model Ollama", value=ollama_model, key="gen_ollama_model_txt")
-                gen_api_key = ""
-                gen_gemini_model = model_name
-            else:
-                gen_api_key = st.text_input(
-                    "Gemini API Key",
-                    type="password",
-                    value=api_key or os.getenv("GEMINI_API_KEY", ""),
-                    key="gen_gemini_key",
+        with st.expander(
+            f"✨ Lengkapi Pembahasan Otomatis dengan Gemini AI ({len(missing_exp_indices)} soal belum punya pembahasan)",
+            expanded=(len(missing_exp_indices) > 0),
+        ):
+            if missing_exp_indices:
+                st.warning(
+                    f"Terdeteksi **{len(missing_exp_indices)} dari {len(df_cur)} soal** belum memiliki pembahasan lengkap "
+                    "(kosong atau hanya placeholder). Anda bisa melengkapinya otomatis menggunakan **Gemini API Key** di sidebar."
                 )
-                gen_gemini_model = st.selectbox("Model Gemini", GEMINI_MODELS, index=0, key="gen_gemini_model")
-                gen_ollama_url = ollama_url
-                gen_ollama_model = ollama_model
+            else:
+                st.success("Semua soal sudah memiliki pembahasan. Anda tetap bisa generate ulang jika diperlukan.")
 
-        target_indices = (
-            missing_exp_indices
-            if gen_scope.startswith("Hanya")
-            else list(df_cur.index)
+            gcol1, gcol2 = st.columns(2)
+            with gcol1:
+                gen_scope = st.radio(
+                    "Target Soal:",
+                    [
+                        f"Hanya yang kosong/placeholder ({len(missing_exp_indices)} soal)",
+                        f"Semua soal ({len(df_cur)} soal)",
+                    ],
+                    index=0 if missing_exp_indices else 1,
+                    key="gen_exp_scope",
+                )
+                solve_answer_opt = st.checkbox(
+                    "Sekaligus tentukan/verifikasi kunci jawaban (`correct_answer`)",
+                    value=(bool(stats) and stats.get("keys_found", len(df_cur)) < len(df_cur)),
+                    help="Centang jika file soal Anda tidak memiliki kunci jawaban, atau biarkan tidak tercentang agar AI mengikuti kunci jawaban yang sudah ada."
+                )
+
+            with gcol2:
+                st.caption(
+                    f"Model aktif: **`{model_name}`** • Status Key: "
+                    + ("✅ Siap dipakai" if api_key.strip() else "⚠️ Belum diisi di sidebar")
+                )
+
+            target_indices = (
+                missing_exp_indices
+                if gen_scope.startswith("Hanya")
+                else list(df_cur.index)
+            )
+
+            if st.button(
+                f"✨ Generate Pembahasan untuk {len(target_indices)} Soal",
+                disabled=(len(target_indices) == 0),
+                key="btn_generate_explanations",
+            ):
+                if not api_key.strip():
+                    st.error("Masukkan & simpan Gemini API Key di sidebar terlebih dahulu.")
+                else:
+                    updated_df = df_cur.copy()
+                    batch_size = 5
+                    total_batches = (len(target_indices) + batch_size - 1) // batch_size
+                    progress_bar = st.progress(0, text="Menyiapkan pembuatan pembahasan...")
+                    filled_count = 0
+                    used_gen_engine = ""
+
+                    try:
+                        for b_idx in range(total_batches):
+                            batch_idxs = target_indices[b_idx * batch_size : (b_idx + 1) * batch_size]
+                            batch_payload = []
+                            for ridx in batch_idxs:
+                                r = updated_df.loc[ridx]
+                                batch_payload.append({
+                                    "row_id": int(ridx),
+                                    "question_text": str(r.get("question_text", "")),
+                                    "option_a": str(r.get("option_a", "")),
+                                    "option_b": str(r.get("option_b", "")),
+                                    "option_c": str(r.get("option_c", "")),
+                                    "option_d": str(r.get("option_d", "")),
+                                    "option_e": str(r.get("option_e", "")),
+                                    "correct_answer": str(r.get("correct_answer", "A")),
+                                    "existing_explanation": str(r.get("explanation", "")),
+                                })
+
+                            progress_bar.progress(
+                                b_idx / total_batches,
+                                text=f"Membuat pembahasan batch {b_idx + 1}/{total_batches} ({len(batch_idxs)} soal)...",
+                            )
+                            gen_results, used_gen_engine = generate_explanations_batch(
+                                batch_payload,
+                                res_type,
+                                config={
+                                    "api_key": api_key.strip(),
+                                    "model_name": model_name,
+                                    "auto_fallback": auto_fallback,
+                                },
+                                solve_answer=solve_answer_opt,
+                            )
+
+                            for res_item in gen_results:
+                                rid = res_item.get("row_id")
+                                if rid is None or rid not in updated_df.index:
+                                    continue
+                                new_exp = str(res_item.get("explanation", "") or "").strip()
+                                if new_exp:
+                                    old_exp = str(updated_df.at[rid, "explanation"] or "")
+                                    tkp_line_m = re.search(r'(Skor:\s*(?:[A-E]\s*=\s*[1-5][,\s]*)+)', old_exp, re.IGNORECASE)
+                                    if res_type == "TKP" and tkp_line_m and "skor:" not in new_exp.lower():
+                                        new_exp = f"{tkp_line_m.group(1).strip()}\n{new_exp}"
+                                    updated_df.at[rid, "explanation"] = new_exp
+                                    filled_count += 1
+
+                                new_topic = str(res_item.get("topic", "") or "").strip()
+                                if new_topic and new_topic.lower() != "umum":
+                                    updated_df.at[rid, "topic"] = new_topic
+
+                                if solve_answer_opt:
+                                    new_ans = str(res_item.get("correct_answer", "") or "").strip().upper()
+                                    if new_ans in ["A", "B", "C", "D", "E"]:
+                                        updated_df.at[rid, "correct_answer"] = new_ans
+
+                            st.session_state["df_result"] = updated_df
+
+                        progress_bar.progress(1.0, text="Selesai!")
+                        st.success(f"Berhasil melengkapi pembahasan untuk {filled_count} soal menggunakan {used_gen_engine}!")
+                        st.rerun()
+                    except Exception as e:
+                        st.session_state["df_result"] = updated_df
+                        st.error(f"Terjadi kesalahan pada batch {b_idx + 1}: {e} (hasil batch sebelumnya tetap tersimpan).")
+
+        st.subheader(f"📝 Preview & Edit Hasil ({res_type}) Sebelum Export")
+        edited_df = st.data_editor(df_cur, num_rows="dynamic", width="stretch")
+
+        excel_data = export_to_ruangnalar_template(edited_df, tpl_bytes_auto)
+        out_filename = build_output_filename(
+            res_type, st.session_state.get("result_source_filename"), ext="xlsx"
         )
 
-        if st.button(
-            f"✨ Generate Pembahasan untuk {len(target_indices)} Soal",
-            disabled=(len(target_indices) == 0),
-            key="btn_generate_explanations",
-        ):
-            is_ollama = gen_engine_label.startswith("Offline")
-            if not is_ollama and not gen_api_key.strip():
-                st.error("Masukkan Gemini API Key terlebih dahulu, atau pilih Offline AI Lokal (Ollama).")
-            elif is_ollama and not gen_ollama_model.strip():
-                st.error("Masukkan nama model Ollama terlebih dahulu.")
+        st.download_button(
+            label=f"📥 Download {out_filename}",
+            data=excel_data,
+            file_name=out_filename,
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        )
+
+else:
+    st.subheader(f"💬 Chat Asisten AI ({model_name} • Konteks: {exam_type})")
+    if not api_key.strip():
+        st.warning("Masukkan dan klik **💾 Simpan Key** di sidebar kiri terlebih dahulu untuk menggunakan fitur Chat AI.")
+
+    ctx_df = st.session_state.get("df_result")
+    c_opt1, c_opt2, c_opt3 = st.columns([3, 2, 1])
+    with c_opt1:
+        use_table_ctx = st.checkbox(
+            f"Sertakan konteks tabel soal hasil konversi ({len(ctx_df)} soal)" if ctx_df is not None else "Belum ada tabel soal hasil konversi",
+            value=(ctx_df is not None),
+            disabled=(ctx_df is None),
+        )
+    with c_opt2:
+        last_assistant_msgs = [m["content"] for m in st.session_state["chat_messages"] if m["role"] == "assistant"]
+        if last_assistant_msgs:
+            if st.button("📋 Kirim Balasan Terakhir ke Editor Markdown"):
+                st.session_state["md_editor_text"] = last_assistant_msgs[-1]
+                st.success("Disalin ke Editor Markdown! Pindah ke menu **📄 Konverter Soal → Excel** lalu klik Proses.")
+    with c_opt3:
+        if st.button("🗑️ Reset Chat", disabled=not st.session_state["chat_messages"]):
+            st.session_state["chat_messages"] = []
+            st.rerun()
+
+    quick_prompt = None
+    if not st.session_state["chat_messages"]:
+        st.caption("Mulai cepat:")
+        q1, q2, q3 = st.columns(3)
+        with q1:
+            if st.button(f"✨ Buatkan 5 soal {exam_type} format .md"):
+                quick_prompt = f"Buatkan 5 soal HOTS {profile_now['label']} lengkap dengan opsi A-E, kunci jawaban, dan pembahasan dalam format Markdown siap konversi."
+        with q2:
+            if st.button(f"📘 Ringkas materi & trik {exam_type}"):
+                quick_prompt = f"Berikan ringkasan kisi-kisi topik dan trik cepat menjawab soal {profile_now['label']}."
+        with q3:
+            if ctx_df is not None:
+                if st.button("🔍 Cek ulang kunci tabel soal"):
+                    quick_prompt = "Periksa kunci jawaban dan pembahasan pada tabel soal hasil konversi saya. Sebutkan nomor mana saja yang perlu diperbaiki jika ada."
             else:
-                updated_df = df_cur.copy()
-                batch_size = 5
-                total_batches = (len(target_indices) + batch_size - 1) // batch_size
-                progress_bar = st.progress(0, text="Menyiapkan pembuatan pembahasan...")
-                filled_count = 0
-                used_gen_engine = ""
+                if st.button("🛠️ Cara ubah teks soal jadi Markdown"):
+                    quick_prompt = f"Bagaimana cara merapikan teks soal {exam_type} mentah dari PDF menjadi format Markdown yang rapi? Berikan contohnya."
 
-                try:
-                    for b_idx in range(total_batches):
-                        batch_idxs = target_indices[b_idx * batch_size : (b_idx + 1) * batch_size]
-                        batch_payload = []
-                        for ridx in batch_idxs:
-                            r = updated_df.loc[ridx]
-                            batch_payload.append({
-                                "row_id": int(ridx),
-                                "question_text": str(r.get("question_text", "")),
-                                "option_a": str(r.get("option_a", "")),
-                                "option_b": str(r.get("option_b", "")),
-                                "option_c": str(r.get("option_c", "")),
-                                "option_d": str(r.get("option_d", "")),
-                                "option_e": str(r.get("option_e", "")),
-                                "correct_answer": str(r.get("correct_answer", "A")),
-                                "existing_explanation": str(r.get("explanation", "")),
-                            })
+    for msg in st.session_state["chat_messages"]:
+        with st.chat_message(msg["role"]):
+            st.markdown(msg["content"])
 
-                        progress_bar.progress(
-                            b_idx / total_batches,
-                            text=f"Membuat pembahasan batch {b_idx + 1}/{total_batches} ({len(batch_idxs)} soal)...",
-                        )
-                        gen_results, used_gen_engine = generate_explanations_batch(
-                            batch_payload,
-                            res_type,
-                            engine="ollama" if is_ollama else "gemini",
-                            config={
-                                "ollama_url": gen_ollama_url,
-                                "ollama_model": gen_ollama_model.strip(),
-                                "api_key": gen_api_key.strip(),
-                                "model_name": gen_gemini_model,
-                                "auto_fallback": True,
-                            },
-                            solve_answer=solve_answer_opt,
-                        )
-
-                        for res_item in gen_results:
-                            rid = res_item.get("row_id")
-                            if rid is None or rid not in updated_df.index:
-                                continue
-                            new_exp = str(res_item.get("explanation", "") or "").strip()
-                            if new_exp:
-                                # Pertahankan baris skor TKP yang sudah ada jika AI belum menyertakannya
-                                old_exp = str(updated_df.at[rid, "explanation"] or "")
-                                tkp_line_m = re.search(r'(Skor:\s*(?:[A-E]\s*=\s*[1-5][,\s]*)+)', old_exp, re.IGNORECASE)
-                                if res_type == "TKP" and tkp_line_m and "skor:" not in new_exp.lower():
-                                    new_exp = f"{tkp_line_m.group(1).strip()}\n{new_exp}"
-                                updated_df.at[rid, "explanation"] = new_exp
-                                filled_count += 1
-
-                            new_topic = str(res_item.get("topic", "") or "").strip()
-                            if new_topic and new_topic.lower() != "umum":
-                                updated_df.at[rid, "topic"] = new_topic
-
-                            if solve_answer_opt:
-                                new_ans = str(res_item.get("correct_answer", "") or "").strip().upper()
-                                if new_ans in ["A", "B", "C", "D", "E"]:
-                                    updated_df.at[rid, "correct_answer"] = new_ans
-
-                        st.session_state["df_result"] = updated_df
-
-                    progress_bar.progress(1.0, text="Selesai!")
-                    st.success(f"Berhasil melengkapi pembahasan untuk {filled_count} soal menggunakan {used_gen_engine}!")
-                    st.rerun()
-                except Exception as e:
-                    st.session_state["df_result"] = updated_df
-                    st.error(f"Terjadi kesalahan pada batch {b_idx + 1}: {e} (hasil batch sebelumnya tetap tersimpan).")
-
-    st.subheader(f"📝 Preview & Edit Hasil ({res_type}) Sebelum Export")
-    edited_df = st.data_editor(df_cur, num_rows="dynamic", width="stretch")
-
-    excel_data = export_to_ruangnalar_template(edited_df, tpl_bytes_auto)
-    out_filename = build_output_filename(
-        res_type, st.session_state.get("result_source_filename"), ext="xlsx"
+    typed_prompt = st.chat_input(
+        f"Tanya apa saja soal {exam_type}, minta buatkan soal Markdown, atau cek pembahasan...",
+        disabled=not bool(api_key.strip()),
     )
+    final_prompt = typed_prompt or quick_prompt
 
-    st.download_button(
-        label=f"📥 Download {out_filename}",
-        data=excel_data,
-        file_name=out_filename,
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-    )
+    if final_prompt:
+        if not api_key.strip():
+            st.error("Masukkan Gemini API Key di sidebar terlebih dahulu.")
+        else:
+            st.session_state["chat_messages"].append({"role": "user", "content": final_prompt})
+            with st.chat_message("user"):
+                st.markdown(final_prompt)
+
+            with st.chat_message("assistant"):
+                with st.spinner(f"Sedang mengetik ({model_name})..."):
+                    try:
+                        reply = chat_with_gemini(
+                            st.session_state["chat_messages"],
+                            key=api_key.strip(),
+                            model_id=model_name,
+                            exam_type=exam_type,
+                            context_df=ctx_df if use_table_ctx else None,
+                            auto_retry=auto_fallback,
+                        )
+                        st.markdown(reply)
+                        st.session_state["chat_messages"].append({"role": "assistant", "content": reply})
+                        st.rerun()
+                    except Exception as e:
+                        st.error(f"Gagal membalas chat: {e}")
